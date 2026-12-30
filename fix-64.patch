@@ -1,0 +1,139 @@
+diff --git a/starlette_exporter/middleware.py b/starlette_exporter/middleware.py
+index 2b8ec31..fa071b4 100644
+--- a/starlette_exporter/middleware.py
++++ b/starlette_exporter/middleware.py
+@@ -283,6 +283,33 @@ class PrometheusMiddleware:
+         else:
+             pass
+ 
++    @property
++    def exceptions_count(self):
++        """
++        Optional metric tracking unhandled exceptions raised per route and exception type.
++        """
++        if (
++            self.optional_metrics_list is not None
++            and optional_metrics.exceptions in self.optional_metrics_list
++        ):
++            metric_name = f"{self.prefix}_exceptions_total"
++            if metric_name not in PrometheusMiddleware._metrics:
++                PrometheusMiddleware._metrics[metric_name] = Counter(
++                    metric_name,
++                    "Total unhandled exceptions",
++                    (
++                        "method",
++                        "path",
++                        "exception_type",
++                        "app_name",
++                        *self.request_labels.keys(),
++                        *self.response_labels.keys(),
++                    ),
++                )
++            return PrometheusMiddleware._metrics[metric_name]
++        else:
++            pass
++
+     @property
+     def request_time(self):
+         metric_name = f"{self.prefix}_request_duration_seconds"
+@@ -541,4 +568,22 @@ class PrometheusMiddleware:
+         self.request_time.labels(*labels).observe(end - begin, **extra)
+ 
+         if exception:
++            if (
++                self.optional_metrics_list is not None
++                and optional_metrics.exceptions in self.optional_metrics_list
++                and self.exceptions_count is not None
++            ):
++                exc_response_labels = (
++                    response_labels
++                    if len(response_labels) == len(self.response_labels)
++                    else [""] * len(self.response_labels)
++                )
++                self.exceptions_count.labels(
++                    method,
++                    path,
++                    type(exception).__name__,
++                    self.app_name,
++                    *request_labels,
++                    *exc_response_labels,
++                ).inc(**extra)
+             raise exception
+diff --git a/starlette_exporter/optional_metrics.py b/starlette_exporter/optional_metrics.py
+index 9d13ddd..448c9bc 100644
+--- a/starlette_exporter/optional_metrics.py
++++ b/starlette_exporter/optional_metrics.py
+@@ -17,8 +17,10 @@ app.add_middleware(PrometheusMiddleware, optional_metrics=[response_body_size, r
+ 
+ response_body_size = "response_body_size"
+ request_body_size = "request_body_size"
++exceptions = "exceptions"
+ 
+ all_metrics = [
+     response_body_size,
+     request_body_size,
++    exceptions,
+ ]
+diff --git a/tests/test_middleware.py b/tests/test_middleware.py
+index 8364c6e..3858d33 100644
+--- a/tests/test_middleware.py
++++ b/tests/test_middleware.py
+@@ -20,7 +20,11 @@ from starlette_exporter import (
+     handle_metrics,
+     handle_openmetrics,
+ )
+-from starlette_exporter.optional_metrics import request_body_size, response_body_size
++from starlette_exporter.optional_metrics import (
++    exceptions,
++    request_body_size,
++    response_body_size,
++)
+ 
+ 
+ @pytest.fixture
+@@ -666,6 +670,45 @@ class TestOptionalMetrics:
+         rec_size = rec_size_metric[0].split("} ")[1]
+         assert float(rec_size) > 0.1
+ 
++    def test_exceptions_metric_not_registered_by_default(self, testapp):
++        client = TestClient(testapp(), raise_server_exceptions=False)
++        client.get("/unhandled")
++        metrics = client.get("/metrics").content.decode()
++        assert "starlette_exceptions_total" not in metrics
++
++    def test_exceptions_metric_counts_unhandled_exceptions(self, testapp):
++        app = testapp(optional_metrics=[exceptions])
++        client = TestClient(app, raise_server_exceptions=False)
++        client.get("/200")
++        client.get("/500")
++        with pytest.raises(KeyError):
++            TestClient(app, raise_server_exceptions=True).get("/unhandled/abc")
++        client.get("/unhandled/def")
++        metrics = client.get("/metrics").content.decode()
++
++        assert (
++            """starlette_exceptions_total{app_name="starlette",exception_type="KeyError",method="GET",path="/unhandled/{test_param}"} 2.0"""
++            in metrics
++        ), metrics
++        assert 'path="/200"' not in "\n".join(
++            s for s in metrics.split("\n") if "starlette_exceptions_total" in s
++        )
++        assert 'path="/500"' not in "\n".join(
++            s for s in metrics.split("\n") if "starlette_exceptions_total" in s
++        )
++
++    def test_exceptions_metric_with_response_header_label(self, testapp):
++        labels = {"foo": from_response_header("foo")}
++        app = testapp(optional_metrics=[exceptions], labels=labels)
++        client = TestClient(app, raise_server_exceptions=False)
++        with pytest.raises(KeyError):
++            TestClient(app, raise_server_exceptions=True).get("/unhandled")
++        metrics = client.get("/metrics").content.decode()
++        assert (
++            """starlette_exceptions_total{app_name="starlette",exception_type="KeyError",foo="",method="GET",path="/unhandled"} 1.0"""
++            in metrics
++        ), metrics
++
+ 
+ class TestAlwaysUseIntStatus:
+     """Tests for always_use_int_status flag"""
